@@ -325,6 +325,7 @@ function vHistory() {
   return `<div class="grid g4">${kpi('Best GW', best.points, 'GW' + best.event)}${kpi('Worst GW', worst.points, 'GW' + worst.event)}${kpi('Avg points/GW', num(h.reduce((a, g) => a + g.points, 0) / h.length), 'gross')}${kpi('Transfer hits', '−' + h.reduce((a, g) => a + g.event_transfers_cost, 0), `${h.reduce((a, g) => a + g.event_transfers, 0)} transfers made`)}</div>
   <div class="grid g2" style="margin-top:14px"><div class="card"><h3>Points per GW vs average</h3>${barLine(h.map(g => g.points), h.map(g => ev.get(g.event)?.average_entry_score ?? null), h.map(g => g.event))}</div>
   <div class="card"><h3>Overall rank</h3>${lineChart(h.map(g => g.overall_rank), h.map(g => g.event), true)}<div class="note">Higher on the chart = better rank.</div></div></div>
+   ${projCard()}
   <div class="card" style="margin-top:14px"><h3>Chips used</h3>${chips}</div>
   <div class="card" style="margin-top:14px"><h3>Gameweek log</h3>${table(['GW', 'Pts', 'Net', 'Avg', 'GW rank', 'Overall rank', 'Transfers', 'Hit', 'Bench pts'], h.slice().reverse().map((g, i) => [g.event, g.points, net[h.length - 1 - i], ev.get(g.event)?.average_entry_score ?? '—', fmtInt(g.rank), fmtInt(g.overall_rank), g.event_transfers, g.event_transfers_cost ? '−' + g.event_transfers_cost : '—', g.points_on_bench]))}</div>
   ${past.length ? `<div class="card" style="margin-top:14px"><h3>Past seasons</h3>${table(['Season', 'Points', 'Rank'], past)}</div>` : ''}`;
@@ -445,6 +446,106 @@ function vScorers() {
   <div class="card" style="margin-top:14px"><h3>Hidden gems · low ownership, strong data</h3>
     ${rows2.length ? table(h2, rows2) : '<div class="note">No candidates found.</div>'}
     <div class="note">Fit players under ${SC.gemOwn}% owned with ≥${SC.gemMins} minutes, ranked within their position by ${SC.wX * 100}% xGI/90, ${SC.wF * 100}% form and ${SC.wE * 100}% FPL ep_next (gem score 0–100). A gem with form below its xGI/90 may be due returns; one with a live streak is already delivering. xGI/90 shows "n/a" if the API does not provide it. This is a ranking aid, not a forecast.</div></div>`;
+}
+
+// ---------- Projected end-of-season rank (estimate) ----------
+// Points: current total + remaining GWs x (average manager score + your assumed edge over average).
+// Rank: your gap to the cumulative average mapped through a bell curve whose spread is calibrated from your own
+// past (gap, rank) pairs, then anchored to your current rank. A rough model, not a forecast of other managers.
+const PJ = { last: 6, shrink: 8, minGw: 4, season: 38 };
+function pjPhi(z) {
+  const x = Math.abs(z) / Math.SQRT2, t = 1 / (1 + 0.3275911 * x);
+  const erf = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return z >= 0 ? 0.5 * (1 + erf) : 0.5 * (1 - erf);
+}
+function pjInv(p) { // inverse normal CDF (Acklam)
+  const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239],
+    b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572],
+    c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783],
+    d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
+  p = Math.min(1 - 1e-12, Math.max(1e-12, p));
+  let q, r;
+  if (p < 0.02425) { q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+  if (p > 0.97575) { q = Math.sqrt(-2 * Math.log(1 - p)); return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+  q = p - 0.5; r = q * q;
+  return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+}
+const pjMean = a => a.reduce((s, x) => s + x, 0) / a.length;
+const pjSd = a => { const m = pjMean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / Math.max(a.length - 1, 1)); };
+const fmtRank = r => r == null ? '—' : r >= 1e6 ? (r / 1e6).toFixed(2) + 'm' : r >= 1e3 ? (Math.round(r / 100) / 10) + 'k' : String(Math.round(r));
+const pjSigned = x => (x >= 0 ? '+' : '−') + Math.abs(x).toFixed(1);
+
+function pjModel() {
+  const B = S.boot, ev = new Map((B.events || []).map(e => [e.id, e]));
+  const rows = (D.hist || []).filter(g => ev.get(g.event)?.finished && ev.get(g.event).average_entry_score > 0);
+  const n = rows.length;
+  if (n < PJ.minGw) return { err: `Too early: this needs at least ${PJ.minGw} finished gameweeks (you have ${n}).` };
+  let A = 0; const gap = [], delta = [], avgs = [];
+  for (const g of rows) {
+    const a = ev.get(g.event).average_entry_score; A += a; avgs.push(a);
+    gap.push(g.total_points - A); delta.push(g.points - g.event_transfers_cost - a);
+  }
+  const shr = n / (n + PJ.shrink), central = (0.5 * pjMean(delta) + 0.5 * pjMean(delta.slice(-PJ.last))) * shr, se = pjSd(delta) / Math.sqrt(n);
+  const dl = { cautious: central - se, central, optimistic: central + se };
+  const last = rows[n - 1], rem = PJ.season - last.event, fAvg = pjMean(avgs);
+  const pts = {}; for (const k in dl) pts[k] = last.total_points + rem * (fAvg + dl[k]);
+  const N = B.total_players, G0 = gap[n - 1];
+  let cal = null;
+  if (N > 0) {
+    const pr = [];
+    rows.forEach((g, i) => { if (!g.overall_rank) return; const z = pjInv(1 - (g.overall_rank - 0.5) / N), s = gap[i] / z; if (Math.abs(z) > 0.4 && s > 0) pr.push({ k: g.event, s }); });
+    if (pr.length >= 2) {
+      const ls = pr.map(r => Math.log(r.s)), lk = pr.map(r => Math.log(r.k));
+      let p = 0.5;
+      if (pr.length >= 5) { const mx = pjMean(lk), my = pjMean(ls), sxx = lk.reduce((s, x) => s + (x - mx) ** 2, 0); if (sxx > 1e-6) p = Math.min(1, Math.max(0.5, lk.reduce((s, x, i) => s + (x - mx) * (ls[i] - my), 0) / sxx)); }
+      cal = { p, c: Math.exp(pjMean(ls.map((v, i) => v - p * lk[i]))), used: pr.length };
+    }
+  }
+  let rank = null, paths = null;
+  if (cal) {
+    let off = 0;
+    if (last.overall_rank) off = pjInv(1 - (last.overall_rank - 0.5) / N) - G0 / (cal.c * Math.pow(last.event, cal.p));
+    const rankAt = (G, k) => Math.max(1, Math.min(N, N * (1 - pjPhi(G / (cal.c * Math.pow(k, cal.p)) + off))));
+    paths = {}; rank = {};
+    for (const key in dl) {
+      const o = [[last.event, last.overall_rank || rankAt(G0, last.event)]];
+      for (let k = last.event + 1; k <= PJ.season; k++) o.push([k, rankAt(G0 + (k - last.event) * dl[key], k)]);
+      paths[key] = o; rank[key] = o[o.length - 1][1];
+    }
+  }
+  return { n, last, rem, dl, pts, rank, paths, cal, N, act: rows.filter(g => g.overall_rank).map(g => [g.event, g.overall_rank]) };
+}
+function pjChart(act, paths) {
+  const w = 700, h = 260, pl = 58, pr = 14, pt = 14, pb = 28;
+  const all = [...act.map(a => a[1]), ...Object.values(paths).flat().map(p => p[1])].filter(v => v > 0);
+  const lo = Math.log10(Math.min(...all)), hi = Math.log10(Math.max(...all)), sp = (hi - lo) || 1, L0 = lo - sp * 0.06, L1 = hi + sp * 0.06;
+  const k0 = act[0][0], x = k => pl + (k - k0) / ((PJ.season - k0) || 1) * (w - pl - pr), y = r => pt + (Math.log10(r) - L0) / (L1 - L0) * (h - pt - pb);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%">`;
+  for (let e = Math.floor(L0); e <= Math.ceil(L1); e++) for (const m of [1, 2, 5]) { const v = m * Math.pow(10, e); if (Math.log10(v) < L0 || Math.log10(v) > L1) continue; s += `<line x1="${pl}" x2="${w - pr}" y1="${y(v)}" y2="${y(v)}" stroke="#243252"/><text x="2" y="${y(v) + 3}">${fmtRank(v)}</text>`; }
+  const step = Math.max(1, Math.ceil((PJ.season - k0) / 12));
+  for (let k = k0; k <= PJ.season; k += step) s += `<text x="${x(k) - 4}" y="${h - 8}">${k}</text>`;
+  const lowP = paths.cautious, highP = paths.optimistic;
+  s += `<polygon fill="#9fb3d9" opacity=".14" points="${[...lowP, ...highP.slice().reverse()].map(p => `${x(p[0])},${y(p[1])}`).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#9fb3d9" stroke-width="1.5" stroke-dasharray="2 3" points="${lowP.map(p => `${x(p[0])},${y(p[1])}`).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#9fb3d9" stroke-width="1.5" stroke-dasharray="2 3" points="${highP.map(p => `${x(p[0])},${y(p[1])}`).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#ffb020" stroke-width="2" stroke-dasharray="6 4" points="${paths.central.map(p => `${x(p[0])},${y(p[1])}`).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#00ff87" stroke-width="2.5" points="${act.map(p => `${x(p[0])},${y(p[1])}`).join(' ')}"/>`;
+  act.forEach(p => { s += `<circle cx="${x(p[0])}" cy="${y(p[1])}" r="2.5" fill="#00ff87"><title>GW${p[0]}: ${fmtInt(p[1])}</title></circle>`; });
+  for (const [key, col] of [['cautious', '#9fb3d9'], ['central', '#ffb020'], ['optimistic', '#9fb3d9']]) { const e = paths[key][paths[key].length - 1]; s += `<circle cx="${x(e[0])}" cy="${y(e[1])}" r="3" fill="${col}"><title>GW${e[0]} ${key}: ~${fmtRank(e[1])}</title></circle>`; }
+  return s + '</svg>';
+}
+function projCard() {
+  let m; try { m = pjModel(); } catch (e) { m = { err: 'Could not build a projection from this data.' }; }
+  const head = '<h3>Projected end-of-season rank <span class="est">estimate</span></h3>';
+  if (m.err) return `<div class="card" style="margin-top:14px">${head}<div class="note">${esc(m.err)}</div></div>`;
+  const kp = `<div class="grid g4">${kpi('Projected total points', fmtInt(Math.round(m.pts.central)), `range ${fmtInt(Math.round(m.pts.cautious))} – ${fmtInt(Math.round(m.pts.optimistic))}`)}
+    ${kpi('Projected final rank', m.rank ? '~' + fmtRank(m.rank.central) : 'n/a', m.rank ? `range ${fmtRank(m.rank.optimistic)} – ${fmtRank(m.rank.cautious)}` : 'needs more gameweeks')}
+    ${kpi('Assumed edge vs average', pjSigned(m.dl.central) + ' / GW', `range ${pjSigned(m.dl.cautious)} to ${pjSigned(m.dl.optimistic)}`)}
+    ${kpi('Based on', m.n + ' finished GWs', `${m.rem} to play · last ${Math.min(PJ.last, m.n)} weighted`)}</div>`;
+  const chart = m.paths ? `${pjChart(m.act, m.paths)}<div class="note">Log scale, better rank higher up. Green: actual · Orange dashed: central projection · Grey dotted band: cautious to optimistic.</div>`
+    : '<div class="note">The rank chart needs more gameweeks where your rank clearly differs from the middle of the field. The points projection above still applies.</div>';
+  return `<div class="card" style="margin-top:14px">${head}${kp}<div style="margin-top:10px">${chart}</div>
+    <div class="note">How it works: your total is projected as the average manager's score plus your edge per gameweek (an average of your season and recent form, pulled towards zero while the sample is small). The range is one standard error either side. Rank maps your gap to the average manager through a bell curve calibrated on your own past ranks${m.cal ? ` (${m.cal.used} gameweeks used)` : ''} and anchored to your current rank. It cannot see chips, injuries, transfers or how other managers will score, and the rank is the roughest part. Treat it as a guide, not a prediction.</div></div>`;
 }
 
 const VIEWS = { scorers: vScorers, overview: vOverview, squad: vSquad, captain: vCaptain, transfers: vTransfers, fixtures: vFixtures, prices: vPrices, history: vHistory, data: vData };
