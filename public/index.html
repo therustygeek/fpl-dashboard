@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FPL Command Centre</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">⚽</span><div><b>FPL Command Centre</b><small id="sub">Personal analytics</small></div></div>
+  <form id="idform" class="idform">
+    <input id="mid" placeholder="Manager ID or team URL" autocomplete="off">
+    <button class="btn primary" type="submit">Load</button>
+    <button class="btn" type="button" id="refresh" title="Refresh now">↻ Refresh</button>
+    <select id="auto" title="Auto refresh">
+      <option value="0">Auto: off</option>
+      <option value="120000">Auto: 2 min</option>
+      <option value="300000" selected>Auto: 5 min</option>
+      <option value="900000">Auto: 15 min</option>
+    </select>
+  </form>
+  <div id="status" class="status">Not loaded</div>
+</header>
+<div id="banners"></div>
+<nav class="tabs" id="tabs"></nav>
+<main id="view"><div class="empty">Enter your manager ID (the number in <code>fantasy.premierleague.com/entry/<b>123456</b>/event/…</code>) to begin.</div></main>
+<footer>Data: official FPL API (cached server-side). Estimates are labelled. Not affiliated with the Premier League.</footer>
+<script src="app.js"></script>
+</body>
+</html>
